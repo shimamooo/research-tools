@@ -1,0 +1,862 @@
+#!/usr/bin/python3
+"""Taildrop helper: receive files sent from the phone, convert them, notify, drag them.
+
+  taildrop watch           receive files as they arrive and pop them up in a small
+                           window to drag them from (run by taildrop.service); select
+                           several (Ctrl-click, Shift-click, drag a box) to drag them
+                           together or Ctrl+C their paths, and the window goes away once
+                           every file has been dragged somewhere. Dropped on a terminal or
+                           VS Code logged in over SSH, files are rsynced to a folder you pick
+                           on that machine and its paths are pasted.
+  taildrop drag [FILE...]  the same window for given files (default: newest in ~/iphone)
+  taildrop convert FILE... HEIC -> PNG and MOV -> MP4, written next to the originals
+
+Received files land in ~/iphone. HEIC photos arrive as PNG and MOV videos as MP4; the
+originals are kept in ~/.local/share/taildrop/originals.
+"""
+
+import hashlib
+import json
+import math
+import os
+import shlex
+import shutil
+import subprocess
+import sys
+import threading
+import time
+import uuid
+from pathlib import Path
+
+import gi
+
+gi.require_version("GdkPixbuf", "2.0")
+from gi.repository import GdkPixbuf, GLib  # noqa: E402
+
+HOME = Path.home()
+DEST = Path(os.environ.get("TAILDROP_DIR", HOME / "iphone"))
+ORIGINALS = HOME / ".local/share/taildrop/originals"
+CACHE = HOME / ".cache/taildrop"
+INBOX, WORK, THUMBS = CACHE / "inbox", CACHE / "work", CACHE / "thumbs"
+
+HEIC = {".heic", ".heif", ".hif"}
+MOV = {".mov"}
+VIDEO = {".mov", ".mp4", ".m4v"}
+MP4_AUDIO = {"aac", "mp3", "alac", "ac3", "eac3"}
+
+
+def log(*args):
+    print(*args, file=sys.stderr, flush=True)
+
+
+def unique(path: Path) -> Path:
+    """path, or 'name (n).ext' if that is taken."""
+    candidate, n = path, 1
+    while candidate.exists():
+        candidate = path.with_name(f"{path.stem} ({n}){path.suffix}")
+        n += 1
+    return candidate
+
+
+def spawn(cmd):
+    subprocess.Popen(cmd, start_new_session=True,
+                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+
+# ---------- conversion ----------
+
+# Ubuntu's libheif cannot decode iPhone (HEVC) photos, so HEIC goes through Pillow +
+# pillow-heif in a venv: $TAILDROP_HEIC_PYTHON, else ~/.local/share/taildrop/venv, else the
+# one Advanced Right Click installs (~/.local/share/advanced-right-click/venv).
+def _heic_python() -> Path:
+    if os.environ.get("TAILDROP_HEIC_PYTHON"):
+        return Path(os.environ["TAILDROP_HEIC_PYTHON"])
+    own = HOME / ".local/share/taildrop/venv/bin/python"
+    return own if own.exists() else HOME / ".local/share/advanced-right-click/venv/bin/python"
+
+
+HEIC_PYTHON = _heic_python()
+HEIC_TO_PNG = """
+import sys
+import pillow_heif
+from PIL import Image, ImageOps
+pillow_heif.register_heif_opener()
+src = Image.open(sys.argv[1])
+icc = src.info.get("icc_profile")
+img = ImageOps.exif_transpose(src)  # bake in the camera rotation; clears Orientation
+params = {"compress_level": 6, "exif": img.getexif()}
+if icc:
+    params["icc_profile"] = icc
+img.save(sys.argv[2], "PNG", **params)
+"""
+
+
+def heic_to_png(src: Path, out: Path):
+    r = subprocess.run([str(HEIC_PYTHON), "-I", "-c", HEIC_TO_PNG, str(src), str(out)],
+                       capture_output=True, text=True)
+    if r.returncode != 0:
+        raise RuntimeError(r.stderr.strip().splitlines()[-1] if r.stderr.strip()
+                           else "HEIC conversion failed")
+
+
+def mov_to_mp4(src: Path, out: Path):
+    """Remux when the codecs fit in MP4 (fast, lossless), else re-encode to H.264/AAC."""
+    probe = subprocess.run(["ffprobe", "-v", "error", "-print_format", "json", "-show_streams",
+                            str(src)], capture_output=True, text=True, check=True)
+    streams = json.loads(probe.stdout or "{}").get("streams", [])
+    video = [s for s in streams if s.get("codec_type") == "video"
+             and not s.get("disposition", {}).get("attached_pic")]
+    if not video:
+        raise RuntimeError("no video stream")
+    # Only audio ffmpeg can decode: iPhone 16+ clips add a spatial-audio track (APAC)
+    # with no codec name, and mapping it makes the conversion fail.
+    audio = [s for s in streams if s.get("codec_type") == "audio"
+             and s.get("codec_name") not in (None, "", "none", "unknown")]
+    maps = ["-map", f"0:{video[0]['index']}"]
+    maps += [arg for s in audio for arg in ("-map", f"0:{s['index']}")]
+    meta = ["-map_metadata", "0", "-movflags", "+faststart"]
+    vcodec = video[0].get("codec_name")
+    attempts = []
+    if vcodec in ("h264", "hevc") and all(s.get("codec_name") in MP4_AUDIO for s in audio):
+        tag = ["-tag:v", "hvc1"] if vcodec == "hevc" else []
+        attempts.append(maps + ["-c", "copy", *tag] + meta)
+    attempts.append(maps + ["-c:v", "libx264", "-crf", "20", "-preset", "medium",
+                            "-pix_fmt", "yuv420p", "-vf", "scale=trunc(iw/2)*2:trunc(ih/2)*2",
+                            "-c:a", "aac", "-b:a", "192k"] + meta)
+    for args in attempts:
+        r = subprocess.run(["ffmpeg", "-hide_banner", "-nostdin", "-y", "-loglevel", "error",
+                            "-i", str(src), *args, str(out)], capture_output=True, text=True)
+        if r.returncode == 0:
+            return
+        log(f"ffmpeg failed on {src.name}: {r.stderr.strip()[-300:]}")
+    raise RuntimeError("ffmpeg failed")
+
+
+def convert(src: Path) -> Path:
+    """Write the converted file next to src and return it; src itself if nothing to do."""
+    ext = src.suffix.lower()
+    if ext in HEIC:
+        out, fn = src.with_suffix(".png"), heic_to_png
+    elif ext in MOV:
+        out, fn = src.with_suffix(".mp4"), mov_to_mp4
+    else:
+        return src
+    tmp = out.with_name(f".{out.stem}.part{out.suffix}")
+    try:
+        fn(src, tmp)
+    except BaseException:
+        tmp.unlink(missing_ok=True)
+        raise
+    out = unique(out)
+    tmp.rename(out)
+    return out
+
+
+# ---------- thumbnails ----------
+
+def thumbnail(path: Path, size: int = 256) -> Path | None:
+    try:
+        stamp = path.stat().st_mtime_ns
+    except OSError:
+        return None
+    key = hashlib.sha1(f"{path}:{stamp}:{size}".encode()).hexdigest()
+    out = THUMBS / f"{key}.png"
+    if out.exists():
+        return out
+    THUMBS.mkdir(parents=True, exist_ok=True)
+    try:
+        if path.suffix.lower() in VIDEO:
+            subprocess.run(["ffmpeg", "-hide_banner", "-nostdin", "-loglevel", "error", "-y",
+                            "-i", str(path), "-frames:v", "1", "-vf",
+                            f"scale={size}:{size}:force_original_aspect_ratio=decrease",
+                            str(out)], check=True, capture_output=True)
+        else:
+            pb = GdkPixbuf.Pixbuf.new_from_file_at_scale(str(path), size, size, True)
+            pb = pb.apply_embedded_orientation() or pb
+            pb.savev(str(out), "png", [], [])
+    except (GLib.Error, subprocess.CalledProcessError, OSError) as e:
+        log(f"no thumbnail for {path.name}: {e}")
+        return None
+    return out
+
+
+# ---------- SSH machines ----------
+#
+# Files dropped on a terminal or VS Code logged in to another machine over SSH are copied
+# there by the SSH drop service (advanced-sshdrop, from this repository), the
+# same as files dragged from anywhere else. Here only the footer menu that sets the folder
+# on each machine uses it (advanced_right_click/sshdrop.py, from its installed copy).
+
+SSHDROP_APP = Path(os.environ.get("TAILDROP_SSHDROP_APP",
+                                  HOME / ".local/share/advanced-right-click/app"))
+sshdrop = None
+
+
+# ---------- shelf window ----------
+
+Gtk = Gdk = Pango = cairo = None
+THUMB = 160
+COLUMNS = 4
+CLOSE_DELAY_MS = 1200  # once every file has been dragged somewhere, hide after this long
+BAND_THRESHOLD = 4  # px the pointer moves on empty space before a selection box starts
+
+CSS = b"""
+.tile { border: 2px solid transparent; border-radius: 10px; padding: 4px; }
+.tile.selected { border-color: @theme_selected_bg_color;
+                 background-color: alpha(@theme_selected_bg_color, 0.18); }
+.tile.sent .thumb { opacity: 0.4; }
+.check { background-color: @theme_selected_bg_color; color: @theme_selected_fg_color;
+         border-radius: 999px; padding: 3px; margin: 6px; }
+.sent-pill { background-color: rgba(0, 0, 0, 0.72); color: white;
+             border-radius: 999px; padding: 1px 8px; margin: 6px; }
+.band { border: 1px solid @theme_selected_bg_color;
+        background-color: alpha(@theme_selected_bg_color, 0.2); }
+"""
+
+
+def load_gtk():
+    global Gtk, Gdk, Pango, cairo, sshdrop
+    gi.require_version("Gtk", "3.0")
+    gi.require_version("Gdk", "3.0")
+    gi.require_foreign("cairo")
+    import cairo as _cairo
+    from gi.repository import Gdk as _Gdk, Gtk as _Gtk, Pango as _Pango
+    Gtk, Gdk, Pango, cairo = _Gtk, _Gdk, _Pango, _cairo
+    sys.path.insert(0, str(SSHDROP_APP))
+    try:
+        from advanced_right_click import sshdrop as _sshdrop
+        sshdrop = _sshdrop
+    except Exception as e:
+        log(f"SSH drops unavailable: {e!r}")
+
+
+def rounded_rect(cr, x, y, w, h, r):
+    cr.new_sub_path()
+    cr.arc(x + w - r, y + r, r, -math.pi / 2, 0)
+    cr.arc(x + w - r, y + h - r, r, 0, math.pi / 2)
+    cr.arc(x + r, y + h - r, r, math.pi / 2, math.pi)
+    cr.arc(x + r, y + r, r, math.pi, 3 * math.pi / 2)
+    cr.close_path()
+
+
+def overlaps(a, b) -> bool:
+    ax, ay, aw, ah = a
+    bx, by, bw, bh = b
+    return ax < bx + bw and bx < ax + aw and ay < by + bh and by < ay + ah
+
+
+class Tile:
+    """One file on the shelf, or its spinner while it is being converted."""
+
+    def __init__(self, slot):
+        self.slot = slot  # its cell in the grid
+        self.path = self.thumb = self.icon = None  # path stays None until the file is ready
+        self.eb = self.card = self.check = self.pill = None
+        self.selected = self.sent = False
+
+    @property
+    def ready(self):
+        return self.path is not None
+
+
+class Shelf:
+    """Small always-on-top window of draggable files, pinned to the bottom-right corner.
+
+    Selecting works as in a file manager: click selects one file, Ctrl-click adds or removes
+    one, Shift-click selects a range, dragging a box from empty space selects what it
+    touches, Ctrl+A selects all and Esc clears. Dragging a selected file drags the whole
+    selection; dragging any other file drags just that one. Ctrl+C (or Copy paths) copies
+    the selected files' paths, for apps whose drop takes only one file, such as VS Code's
+    terminal. A file is marked sent once it has been dropped somewhere that accepts it or
+    its path copied, and when every file has been sent the window goes away by itself.
+    Dropped on a terminal or VS Code with an SSH login, files are first copied there (see
+    "sending to SSH machines"); VS Code pastes one path a drop, so the rest go on the clipboard.
+
+    In watch mode (persistent) it pops up by itself when a file arrives, without taking
+    keyboard focus, and closing it hides it and clears its files. Otherwise closing quits.
+    All methods run on the GTK main thread (use GLib.idle_add from other threads).
+    """
+
+    def __init__(self, persistent: bool):
+        self.persistent = persistent
+        self.tiles = {}  # key -> Tile, in display order
+        self._range_from = None  # last clicked tile, start of a shift-click range
+        self._pressed = None  # tile under a click that has not been released yet
+        self._drag, self._drag_ok = None, False  # tiles in the drag under way
+        self._band_start = self._band_rect = None  # selection box, in self.area coordinates
+        self._band_base = set()  # tiles that stay selected whatever the box covers
+        self._finish_id = self._note_id = None
+        self._note = ""  # brief message in the footer, e.g. after copying
+
+        css = Gtk.CssProvider()
+        css.load_from_data(CSS)
+        Gtk.StyleContext.add_provider_for_screen(
+            Gdk.Screen.get_default(), css, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION)
+
+        win = Gtk.Window(title="From phone")
+        win.set_keep_above(True)
+        win.set_resizable(False)
+        if persistent:
+            win.set_focus_on_map(False)  # don't steal the keyboard from what you're typing in
+        win.connect("delete-event", self.close)
+        win.connect("key-press-event", self._on_key)
+        # Keep the bottom-right corner pinned as tiles come and go.
+        self._anchor_pending, self._title_h = False, 37
+        win.connect("size-allocate", self._schedule_anchor)
+        win.connect("map-event", self._schedule_anchor)
+
+        self.grid = Gtk.Grid()
+        self.grid.set_column_spacing(8)
+        self.grid.set_row_spacing(8)
+        self.grid.set_column_homogeneous(True)
+
+        self.hint = Gtk.Label()
+        self.hint.get_style_context().add_class("dim-label")
+        self.hint.set_xalign(0)
+        self.hint.set_ellipsize(Pango.EllipsizeMode.END)
+        self.hint.set_max_width_chars(44)
+        self.select_btn = Gtk.Button(label="Select all")
+        self.select_btn.set_no_show_all(True)  # only shown once there is more than one file
+        self.select_btn.connect("clicked", lambda b: self._select_all(not self._all_selected()))
+        copy = Gtk.Button(label="Copy paths")
+        copy.set_tooltip_text("Copy the selected files' paths, or all of them if none is "
+                              "selected (Ctrl+C).\nPaste into a terminal with Ctrl+Shift+V.")
+        copy.connect("clicked", lambda b: self._copy_paths())
+        folder = Gtk.Button.new_from_icon_name("folder-open-symbolic", Gtk.IconSize.BUTTON)
+        folder.set_tooltip_text(f"Show {DEST}")
+        folder.connect("clicked", lambda b: spawn(["xdg-open", str(DEST)]))
+        remote = Gtk.Button.new_from_icon_name("folder-remote-symbolic", Gtk.IconSize.BUTTON)
+        remote.set_tooltip_text("Folders on SSH machines: files dropped on a terminal logged "
+                                "in to one are copied there")
+        remote.connect("clicked", self._remote_menu)
+        remote.set_no_show_all(sshdrop is None)
+        footer = Gtk.Box(spacing=2)
+        footer.pack_start(self.hint, True, True, 0)
+        for button in (folder, remote, copy, self.select_btn):
+            button.set_relief(Gtk.ReliefStyle.NONE)
+            button.set_can_focus(False)  # keys stay with the window: Esc, Ctrl+A, Ctrl+C
+            footer.pack_end(button, False, False, 0)
+
+        outer = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+        outer.props.margin = 12
+        outer.pack_start(self.grid, True, True, 0)
+        outer.pack_start(footer, False, False, 0)
+
+        # The selection box is drawn on a layer above the tiles that lets clicks through, and
+        # started from any empty space: the event box under everything gets those presses.
+        self.band = Gtk.Box()  # no window of its own, so clicks reach the tiles below it
+        self.band.connect_after("draw", self._draw_band)
+        overlay = Gtk.Overlay()
+        overlay.add(outer)
+        overlay.add_overlay(self.band)
+        overlay.set_overlay_pass_through(self.band, True)
+        self.area = Gtk.EventBox()
+        self.area.add(overlay)
+        self.area.connect("button-press-event", self._band_press)
+        self.area.connect("motion-notify-event", self._band_motion)
+        self.area.connect("button-release-event", self._band_release)
+        win.add(self.area)
+        self.win = win
+        self._refresh()
+
+    def close(self, *args):
+        if not self.persistent:
+            Gtk.Clipboard.get(Gdk.SELECTION_CLIPBOARD).store()  # keep copied paths after quitting
+            Gtk.main_quit()
+            return True
+        self._cancel_finish()
+        self.win.hide()
+        for child in self.grid.get_children():
+            child.destroy()
+        self.tiles.clear()
+        self._range_from = self._pressed = self._drag = None
+        self._band_start = self._band_rect = None
+        self._refresh()
+        return True  # keep the window for the next file
+
+    # --- tiles ---
+    def _tile(self, key) -> Tile:
+        """The tile for key, emptied, or a new one at the end."""
+        tile = self.tiles.get(key)
+        if tile is None:
+            slot = Gtk.Box()
+            n = len(self.tiles)
+            self.grid.attach(slot, n % COLUMNS, n // COLUMNS, 1, 1)
+            tile = self.tiles[key] = Tile(slot)
+        for old in tile.slot.get_children():
+            old.destroy()
+        tile.path = tile.thumb = tile.icon = None
+        tile.eb = tile.card = tile.check = tile.pill = None
+        tile.selected = tile.sent = False
+        return tile
+
+    def _show(self, tile: Tile, widget):
+        widget.set_halign(Gtk.Align.CENTER)  # leave the rest of the cell free for box-selecting
+        widget.set_valign(Gtk.Align.START)
+        tile.slot.pack_start(widget, True, True, 0)
+        tile.slot.show_all()
+        self._cancel_finish()  # a new file is not sent yet
+        self._refresh()
+        if not self.win.get_visible():
+            self._anchor()  # estimate before mapping; corrected once the frame is known
+            self.win.show_all()
+
+    def add_pending(self, key, name: str):
+        tile = self._tile(key)
+        spinner = Gtk.Spinner()
+        spinner.set_size_request(48, 48)
+        spinner.start()
+        holder = Gtk.Box()
+        holder.set_size_request(THUMB, THUMB * 3 // 4)
+        holder.set_center_widget(spinner)
+        self._show(tile, self._card(holder, f"{name}\nconverting…"))
+
+    def add(self, key, f: Path, thumb: Path | None):
+        tile = self._tile(key)
+        tile.path, tile.thumb = f, thumb
+        if thumb:
+            image = Gtk.Image.new_from_file(str(thumb))
+        else:
+            image = Gtk.Image.new_from_icon_name("text-x-generic", Gtk.IconSize.DIALOG)
+        image.get_style_context().add_class("thumb")
+
+        check_icon = Gtk.Image.new_from_icon_name("object-select-symbolic", Gtk.IconSize.MENU)
+        check_icon.show()
+        tile.check = Gtk.Box()
+        tile.check.add(check_icon)
+        tile.check.get_style_context().add_class("check")
+        tile.check.set_halign(Gtk.Align.END)
+        tile.check.set_valign(Gtk.Align.START)
+        tile.pill = Gtk.Label()
+        tile.pill.set_markup("<small><b>✓ Sent</b></small>")
+        tile.pill.get_style_context().add_class("sent-pill")
+        tile.pill.set_halign(Gtk.Align.CENTER)
+        tile.pill.set_valign(Gtk.Align.END)
+        overlay = Gtk.Overlay()
+        overlay.add(image)
+        for badge in (tile.check, tile.pill):
+            badge.set_no_show_all(True)  # shown by _refresh while selected / once sent
+            overlay.add_overlay(badge)
+            overlay.set_overlay_pass_through(badge, True)
+        tile.card = self._card(overlay, f.name)
+
+        eb = tile.eb = Gtk.EventBox()
+        eb.add(tile.card)
+        eb.set_tooltip_text(f"{f}\nCtrl-click to select several · double-click to open")
+        eb.drag_source_set(Gdk.ModifierType.BUTTON1_MASK, [], Gdk.DragAction.COPY)
+        eb.drag_source_add_uri_targets()
+        eb.connect("drag-begin", lambda w, ctx: self._drag_begin(tile, ctx))
+        eb.connect("drag-data-get", self._drag_data_get)
+        eb.connect("drag-failed", self._drag_failed)
+        eb.connect("drag-end", self._drag_end)
+        eb.connect("button-press-event", lambda w, e: self._on_press(tile, e))
+        eb.connect("button-release-event", lambda w, e: self._on_release(tile, e))
+        eb.connect("realize", lambda w: w.get_window().set_cursor(
+            Gdk.Cursor.new_from_name(w.get_display(), "grab")))
+        self._show(tile, eb)
+
+    def add_message(self, text: str):
+        self._show(self._tile(object()), Gtk.Label(label=text))
+
+    @staticmethod
+    def _card(top, text: str):
+        label = Gtk.Label(label=text)
+        label.set_max_width_chars(20)
+        label.set_ellipsize(Pango.EllipsizeMode.MIDDLE)
+        label.set_justify(Gtk.Justification.CENTER)
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
+        box.get_style_context().add_class("tile")
+        box.pack_start(top, True, True, 0)
+        box.pack_start(label, False, False, 0)
+        return box
+
+    def _ready(self) -> list[Tile]:
+        return [t for t in self.tiles.values() if t.ready]
+
+    def _refresh(self):
+        """Bring the tiles' highlights and the footer in line with the selection."""
+        for t in self._ready():
+            ctx = t.card.get_style_context()
+            for name, on in (("selected", t.selected), ("sent", t.sent)):
+                (ctx.add_class if on else ctx.remove_class)(name)
+            t.check.set_visible(t.selected)
+            t.pill.set_visible(t.sent)
+        ready = self._ready()
+        chosen = sum(t.selected for t in ready)
+        sent = sum(t.sent for t in ready)
+        if self._note:
+            text = self._note
+        elif chosen:
+            text = f"{chosen} selected · drag one to send all"
+        elif len(ready) > 1:
+            text = "Ctrl-click or drag a box to select"
+        else:
+            text = "Drag into any app"
+        if sent:
+            text += f" · {sent}/{len(self.tiles)} sent"
+        self.hint.set_text(text)
+        self.hint.set_tooltip_text(text)
+        self.select_btn.set_visible(len(ready) > 1)
+        self.select_btn.set_label("Select none" if self._all_selected() else "Select all")
+
+    def _flash(self, text: str, ms: int = 3000):
+        """Show text in the footer for a few seconds."""
+        if self._note_id:
+            GLib.source_remove(self._note_id)
+        self._note = text
+
+        def clear():
+            self._note, self._note_id = "", None
+            self._refresh()
+            return False
+
+        self._note_id = GLib.timeout_add(ms, clear)
+        self._refresh()
+
+    # --- selection ---
+    def _all_selected(self) -> bool:
+        ready = self._ready()
+        return bool(ready) and all(t.selected for t in ready)
+
+    def _select_all(self, on: bool):
+        for t in self._ready():
+            t.selected = on
+        self._range_from = None
+        self._refresh()
+
+    def _on_press(self, tile: Tile, event):
+        if event.button == 1:
+            if event.type == Gdk.EventType._2BUTTON_PRESS:
+                spawn(["xdg-open", str(tile.path)])
+            elif event.type == Gdk.EventType.BUTTON_PRESS:
+                self._pressed = tile
+        return False
+
+    def _on_release(self, tile: Tile, event):
+        """A click that did not turn into a drag: select as a file manager does."""
+        if event.button != 1 or self._pressed is not tile:
+            return False
+        self._pressed = None
+        ctrl = event.state & Gdk.ModifierType.CONTROL_MASK
+        shift = event.state & Gdk.ModifierType.SHIFT_MASK
+        ready = self._ready()
+        if shift and self._range_from in ready:
+            i, j = sorted((ready.index(self._range_from), ready.index(tile)))
+            for n, t in enumerate(ready):
+                t.selected = i <= n <= j or (bool(ctrl) and t.selected)
+        elif ctrl:
+            tile.selected = not tile.selected
+            self._range_from = tile
+        else:
+            for t in ready:
+                t.selected = t is tile
+            self._range_from = tile
+        self._refresh()
+        return True
+
+    def _on_key(self, w, event):
+        ctrl = event.state & Gdk.ModifierType.CONTROL_MASK
+        if event.keyval == Gdk.KEY_Escape:
+            if any(t.selected for t in self._ready()):
+                self._select_all(False)
+            else:
+                self.close()
+            return True
+        if ctrl and event.keyval in (Gdk.KEY_a, Gdk.KEY_A):
+            self._select_all(True)
+            return True
+        if ctrl and event.keyval in (Gdk.KEY_c, Gdk.KEY_C):
+            self._copy_paths()
+            return True
+        return False
+
+    # --- selection box ---
+    def _area_xy(self, event):
+        _, ox, oy = self.area.get_window().get_origin()
+        return event.x_root - ox, event.y_root - oy
+
+    def _band_press(self, w, event):
+        # Only presses on empty space: tiles and buttons have windows of their own.
+        if (event.button != 1 or event.type != Gdk.EventType.BUTTON_PRESS
+                or event.window != self.area.get_window()):
+            return False
+        keep = event.state & (Gdk.ModifierType.CONTROL_MASK | Gdk.ModifierType.SHIFT_MASK)
+        self._band_base = {t for t in self._ready() if t.selected} if keep else set()
+        self._band_start, self._band_rect = self._area_xy(event), None
+        return True
+
+    def _band_motion(self, w, event):
+        if self._band_start is None:
+            return False
+        (x0, y0), (x, y) = self._band_start, self._area_xy(event)
+        if self._band_rect is None and max(abs(x - x0), abs(y - y0)) < BAND_THRESHOLD:
+            return True
+        self._band_rect = (min(x0, x), min(y0, y), abs(x - x0), abs(y - y0))
+        for t in self._ready():
+            t.selected = t in self._band_base or overlaps(self._band_rect, self._bounds(t))
+        self._range_from = None
+        self._refresh()
+        self.band.queue_draw()
+        return True
+
+    def _band_release(self, w, event):
+        if self._band_start is None or event.button != 1:
+            return False
+        if self._band_rect is None and not self._band_base:
+            self._select_all(False)  # a plain click on empty space clears the selection
+        self._band_start = self._band_rect = None
+        self._band_base = set()
+        self.band.queue_draw()
+        return True
+
+    def _bounds(self, tile: Tile):
+        x, y = tile.eb.translate_coordinates(self.area, 0, 0)
+        alloc = tile.eb.get_allocation()
+        return x, y, alloc.width, alloc.height
+
+    def _draw_band(self, w, cr):
+        if self._band_rect:
+            bx, by = w.translate_coordinates(self.area, 0, 0)
+            x, y, width, height = self._band_rect
+            ctx = w.get_style_context()
+            ctx.save()
+            ctx.add_class("band")
+            Gtk.render_background(ctx, cr, x - bx, y - by, width, height)
+            Gtk.render_frame(ctx, cr, x - bx, y - by, width, height)
+            ctx.restore()
+        return False
+
+    # --- copying paths ---
+    def _copy_paths(self):
+        """Put the selected files' paths (all files' if none is selected) on the clipboard,
+        shell-quoted and space-separated as a terminal would paste dropped files."""
+        ready = self._ready()
+        tiles = [t for t in ready if t.selected] or ready
+        if not tiles:
+            return
+        text = " ".join(shlex.quote(str(t.path)) for t in tiles)
+        Gtk.Clipboard.get(Gdk.SELECTION_CLIPBOARD).set_text(text, -1)
+        for t in tiles:
+            t.sent, t.selected = True, False
+        self._flash(f"Copied {len(tiles)} path{'s' if len(tiles) > 1 else ''}")
+        self._sent_changed()
+
+    # --- dragging ---
+    def _drag_begin(self, tile: Tile, ctx):
+        self._pressed = None  # the click became a drag: don't select on release
+        self._cancel_finish()
+        self._drag = [t for t in self._ready() if t.selected] if tile.selected else [tile]
+        self._drag_ok = True
+        Gtk.drag_set_icon_surface(ctx, self._drag_icon(self._drag))
+
+    def _drag_data_get(self, w, ctx, data, info, time_):
+        # Plain local files. Dropped on a terminal logged in over SSH, the SSH drop service
+        # (advanced-sshdrop) copies them there and pastes the paths they get there.
+        if self._drag:
+            data.set_uris([t.path.as_uri() for t in self._drag])
+
+    def _drag_failed(self, w, ctx, result):
+        self._drag_ok = False  # dropped on nothing that takes files, or cancelled
+        return False
+
+    def _drag_end(self, w, ctx):
+        tiles, self._drag = self._drag or [], None
+        if not (self._drag_ok and Gdk.drag_drop_succeeded(ctx)):
+            return
+        for t in tiles:
+            t.sent, t.selected = True, False
+        self._sent_changed()
+
+    def _remote_menu(self, button):
+        if sshdrop:
+            menu = sshdrop.folders_menu(parent=self.win)
+            menu.attach_to_widget(button, None)
+            menu.popup_at_widget(button, Gdk.Gravity.NORTH_EAST, Gdk.Gravity.SOUTH_EAST, None)
+
+    def _drag_icon(self, tiles: list[Tile]):
+        """The dragged files' thumbnails as a small stack, with a count badge when several."""
+        for t in tiles[:3]:
+            if t.icon is None:
+                try:
+                    t.icon = GdkPixbuf.Pixbuf.new_from_file_at_scale(str(t.thumb), 96, 96, True)
+                except (GLib.Error, TypeError):
+                    t.icon = Gtk.IconTheme.get_default().load_icon(
+                        "text-x-generic", 64, Gtk.IconLookupFlags.FORCE_SIZE)
+        icons = [t.icon for t in tiles[:3]]
+        step, pad = 10, 4
+        badge = 13 if len(tiles) > 1 else 0
+        spread = step * (len(icons) - 1)
+        width = max(i.get_width() for i in icons) + spread + 2 * pad + badge
+        height = max(i.get_height() for i in icons) + spread + 2 * pad + badge
+        surface = cairo.ImageSurface(cairo.FORMAT_ARGB32, width, height)
+        cr = cairo.Context(surface)
+        for n in reversed(range(len(icons))):  # back of the stack first, fanned up-right
+            icon = icons[n]
+            x, y = pad + step * n, pad + badge + step * (len(icons) - 1 - n)
+            w, h = icon.get_width(), icon.get_height()
+            rounded_rect(cr, x - 2, y - 2, w + 4, h + 4, 7)
+            cr.set_source_rgba(1, 1, 1, 0.95)
+            cr.fill()
+            cr.save()
+            rounded_rect(cr, x, y, w, h, 5)
+            cr.clip()
+            Gdk.cairo_set_source_pixbuf(cr, icon, x, y)
+            cr.paint()
+            cr.restore()
+        if badge:
+            found, color = self.win.get_style_context().lookup_color("theme_selected_bg_color")
+            cx, cy = width - badge - 1, badge + 1
+            cr.arc(cx, cy, badge, 0, 2 * math.pi)
+            cr.set_source_rgb(*((color.red, color.green, color.blue) if found
+                                else (0.2, 0.45, 0.85)))
+            cr.fill()
+            cr.select_font_face("Sans", cairo.FONT_SLANT_NORMAL, cairo.FONT_WEIGHT_BOLD)
+            cr.set_font_size(13)
+            text = str(len(tiles))
+            ext = cr.text_extents(text)
+            cr.move_to(cx - ext.width / 2 - ext.x_bearing, cy - ext.height / 2 - ext.y_bearing)
+            cr.set_source_rgb(1, 1, 1)
+            cr.show_text(text)
+        surface.set_device_offset(-(width // 2), -(height // 2))  # hotspot: the middle
+        return surface
+
+    # --- going away once everything is sent ---
+    def _sent_changed(self, delay: int = CLOSE_DELAY_MS):
+        self._refresh()
+        self._cancel_finish()
+        if self._all_sent():
+            self._finish_id = GLib.timeout_add(delay, self._finish)
+
+    def _all_sent(self) -> bool:
+        tiles = list(self.tiles.values())
+        return bool(tiles) and all(t.ready and t.sent for t in tiles)
+
+    def _cancel_finish(self):
+        if self._finish_id:
+            GLib.source_remove(self._finish_id)
+            self._finish_id = None
+
+    def _finish(self):
+        self._finish_id = None
+        if self._drag is None and self._all_sent():
+            self.close()
+        return False
+
+    # --- placement ---
+    def _schedule_anchor(self, *args):
+        if not self._anchor_pending:
+            self._anchor_pending = True
+            GLib.idle_add(self._anchor)
+
+    def _anchor(self):
+        """Put the window frame (title bar included) in the work area's bottom-right corner."""
+        self._anchor_pending = False
+        display = self.win.get_display()
+        area = (display.get_primary_monitor() or display.get_monitor(0)).get_workarea()
+        gdk_win = self.win.get_window()
+        if gdk_win is not None and self.win.get_mapped():
+            frame = gdk_win.get_frame_extents()
+            w, h, current = frame.width, frame.height, (frame.x, frame.y)
+            self._title_h = frame.height - gdk_win.get_height()
+        else:
+            _, size = self.win.get_preferred_size()
+            w, h, current = size.width, size.height + self._title_h, None
+        margin = 16
+        target = (area.x + area.width - margin - w, area.y + area.height - margin - h)
+        if target != current:
+            self.win.move(*target)
+        return False
+
+
+# ---------- receiving ----------
+
+def handle(path: Path, shelf: Shelf):
+    key = uuid.uuid4().hex
+    try:
+        if path.suffix.lower() in HEIC | MOV:
+            GLib.idle_add(shelf.add_pending, key, path.name)
+        try:
+            out = convert(path)
+        except Exception as e:  # deliver the original rather than lose it
+            log(f"could not convert {path.name}: {e}")
+            out = path
+        if out != path:
+            ORIGINALS.mkdir(parents=True, exist_ok=True)
+            shutil.move(path, unique(ORIGINALS / path.name))
+        final = unique(DEST / out.name)
+        shutil.move(out, final)
+        try:
+            path.parent.rmdir()
+        except OSError:
+            pass
+        log(f"received {final}")
+        GLib.idle_add(shelf.add, key, final, thumbnail(final, THUMB))
+    except Exception as e:
+        log(f"failed handling {path}: {e}")
+
+
+def receive_loop(shelf: Shelf):
+    while True:
+        r = subprocess.run(["tailscale", "file", "get", "--wait", "--conflict=rename",
+                            str(INBOX)], capture_output=True, text=True)
+        if r.returncode != 0:
+            log(f"tailscale file get failed: {(r.stderr or r.stdout).strip()}")
+            time.sleep(15)
+            continue
+        for f in sorted(INBOX.iterdir()):
+            if not f.is_file():
+                continue
+            job = WORK / uuid.uuid4().hex
+            job.mkdir()
+            moved = job / f.name
+            f.rename(moved)  # out of the inbox before the next `file get`
+            threading.Thread(target=handle, args=(moved, shelf), daemon=True).start()
+
+
+def watch():
+    for d in (DEST, INBOX, WORK):
+        d.mkdir(parents=True, exist_ok=True)
+    load_gtk()
+    shelf = Shelf(persistent=True)
+    threading.Thread(target=receive_loop, args=(shelf,), daemon=True).start()
+    Gtk.main()
+
+
+def newest(folder: Path, n: int) -> list[Path]:
+    files = [p for p in folder.iterdir() if p.is_file() and not p.name.startswith(".")]
+    return sorted(files, key=lambda p: p.stat().st_mtime, reverse=True)[:n]
+
+
+def drag(paths: list[str]):
+    load_gtk()
+    files = [Path(p).resolve() for p in paths] or newest(DEST, 8)
+    shelf = Shelf(persistent=False)
+    for f in files:
+        shelf.add(uuid.uuid4().hex, f, thumbnail(f, THUMB))
+    if not files:
+        shelf.add_message(f"Nothing in {DEST} yet.")
+    Gtk.main()
+
+
+def main():
+    cmd, args = (sys.argv[1], sys.argv[2:]) if len(sys.argv) > 1 else ("", [])
+    if cmd == "watch":
+        watch()
+    elif cmd == "drag":
+        drag(args)
+    elif cmd == "convert" and args:
+        status = 0
+        for a in args:
+            try:
+                print(convert(Path(a).resolve()))
+            except Exception as e:
+                log(f"{a}: {e}")
+                status = 1
+        sys.exit(status)
+    else:
+        print(__doc__.strip(), file=sys.stderr)
+        sys.exit(2)
+
+
+if __name__ == "__main__":
+    main()
