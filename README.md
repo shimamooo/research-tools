@@ -1,5 +1,12 @@
 # Research Tools
 
+<p align="center">
+  <a href="assets/demo.mp4"><img src="assets/demo.gif" width="100%" alt="Demo: a plot dropped on a terminal logged in to a GPU box arrives there with its remote path; phone photos go from the Taildrop shelf to the same terminal"></a>
+  <br>
+  <a href="assets/demo.mp4"><b>▶ Watch the full 80-second video</b></a>
+  · made with <a href="https://www.remotion.dev">Remotion</a> (<a href="demo/">source</a>)
+</p>
+
 Desktop tools for research work on Ubuntu 22.04 and later (GNOME), all installed by one script:
 
 | | |

@@ -1,0 +1,21 @@
+{
+  "name": "research-tools-demo",
+  "private": true,
+  "description": "The README demo video, made with Remotion",
+  "scripts": {
+    "studio": "remotion studio",
+    "render": "remotion render Demo ../assets/demo.mp4 --codec h264 --crf 20",
+    "still": "remotion still Demo"
+  },
+  "dependencies": {
+    "@remotion/cli": "4.0.549",
+    "@remotion/google-fonts": "4.0.549",
+    "react": "19.2.0",
+    "react-dom": "19.2.0",
+    "remotion": "4.0.549"
+  },
+  "devDependencies": {
+    "@types/react": "^19",
+    "typescript": "^5"
+  }
+}
